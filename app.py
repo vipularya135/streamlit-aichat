@@ -1,100 +1,129 @@
 import streamlit as st
 import pandas as pd
-from together import Together
-import math
-
-# API Keys (Alternating)
-API_KEYS = [
-    "bab6a32f23bc26cd8b317cf04b54949c5f95d2c182a09fb66b49700264bafec8"
-]
-api_index = 0  # Track which API key is being used
+import requests
+import os
+import streamlit as st
+import pandas as pd
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
 
 # Constants
-MODEL_NAME = "meta-llama/Llama-3.3-70B-Instruct-Turbo"  # Ensure DeepSeek is available
 FILE_PATH = "4_updated_professor_data.csv"
-BATCH_SIZE = 1000  # Adjust batch size based on dataset size and API limits
+DEFAULT_TOP_K = 5
 
-def get_client():
-    """Get a Together AI client with the next API key."""
-    global api_index
-    api_key = API_KEYS[api_index % len(API_KEYS)]  # Rotate API keys
-    api_index += 1
-    return Together(api_key=api_key)
 
-def together_request(prompt):
-    """Send a request to Together AI using DeepSeek, rotating API keys."""
-    client = get_client()  # Get the next client with a different API key
-    try:
-        response = client.chat.completions.create(
-            model=MODEL_NAME,
-            messages=[{"role": "user", "content": prompt}]
-        )
-        return response.choices[0].message.content.strip()
-    except Exception as e:
-        return f"Error: API request failed - {e}"
+def _choose_text_fields(df: pd.DataFrame):
+    """Return a sensible list of text columns present in the dataframe."""
+    candidate_fields = [
+        "Research Interest 1",
+        "Research Interest 2",
+        "Research Interests",
+        "Research Domain",
+        "Department",
+        "Institution",
+        "Affiliation",
+        "College/Company",
+        "College",
+        "Research Interest",
+        # also include common shorter names
+        "Research",
+        "Interests",
+    ]
+    fields = [f for f in candidate_fields if f in df.columns]
+    if not fields:
+        # fallback: use all string/object columns except the name column
+        fields = [c for c in df.select_dtypes(include=["object"]).columns.tolist()]
+        # prefer to keep Name as first column but we don't want it in combined text
+        if "Name" in fields:
+            fields = [c for c in fields if c != "Name"]
+    return fields
 
-def process_batch(df_batch, user_query):
-    """Send a batch of professor data to DeepSeek AI for ranking."""
-    dataset_text = df_batch.to_csv(index=False)
 
-    # Formulate the LLM prompt
-    prompt = f"""
-    You are an expert in recommending top professors for research collaboration.
-    The user query is: "{user_query}".
+def get_local_recommendations(user_query: str, top_k: int = DEFAULT_TOP_K) -> pd.DataFrame:
+    """Return top_k professor rows from the CSV ranked by TF-IDF cosine similarity to the query.
 
-    Here is a batch of professor data:
-    {dataset_text}
-
-    Your task:
-    - Analyze the dataset.
-    - Select the top 2 most relevant professors.
-    - Provide a short reason (within 20 words) for each recommendation.
-
-    Return the response in a structured format:
-    - Name | Institution | Research Domain | h-index | i10-index | Citations | Short Reason
+    Guarantees:
+    - No repeated professors (deduplicated by Name, case-insensitive).
+    - Returns a Pandas DataFrame with all original columns plus a 'Similarity' column.
     """
-
-    return together_request(prompt)
-
-def batch_process_and_rank(user_query):
-    """Divide dataset into batches, send requests, and aggregate responses."""
     df = pd.read_csv(FILE_PATH)
-    num_batches = math.ceil(len(df) / BATCH_SIZE)
-    all_responses = []
 
-    for i in range(num_batches):
-        start_idx = i * BATCH_SIZE
-        end_idx = start_idx + BATCH_SIZE
-        df_batch = df.iloc[start_idx:end_idx]
-        batch_response = process_batch(df_batch, user_query)
-        all_responses.append(batch_response)
+    # Ensure there's a Name column
+    if "Name" not in df.columns:
+        # try common alternatives
+        possible_name_cols = [c for c in df.columns if "name" in c.lower()]
+        if possible_name_cols:
+            df = df.rename(columns={possible_name_cols[0]: "Name"})
+        else:
+            # create synthetic name column from first two object cols
+            obj_cols = df.select_dtypes(include=["object"]).columns.tolist()
+            if obj_cols:
+                df["Name"] = df[obj_cols[0]].astype(str)
+            else:
+                df["Name"] = df.index.astype(str)
 
-    # Combine responses and pick top 5 overall
-    aggregated_prompt = f"""
-    Below are multiple professor recommendation lists from different dataset batches. Your task:
-    - Merge all responses.
-    - Rank the top 4 most relevant professors overall.
-    - Keep explanations within 20 words.
+    text_fields = _choose_text_fields(df)
+    if not text_fields:
+        df["combined_text"] = df["Name"].fillna("")
+    else:
+        df["combined_text"] = df[text_fields].fillna("").agg(" ".join, axis=1)
 
-    Responses:
-    {"\n\n".join(all_responses)}
+    # If all combined_text is empty, fall back to Name
+    if df["combined_text"].str.strip().replace("", pd.NA).isna().all():
+        df["combined_text"] = df["Name"].fillna("")
 
-    Return the final list in this format:
-    - Name | Institution| h-index | i10-index | Citations | Short Reason
-    """
-    
-    return together_request(aggregated_prompt)
+    # TF-IDF similarity
+    vectorizer = TfidfVectorizer(stop_words="english")
+    try:
+        tfidf_matrix = vectorizer.fit_transform(df["combined_text"].values)
+    except Exception:
+        # If vectorizer fails (e.g., empty corpus), return empty DataFrame
+        return pd.DataFrame(columns=list(df.columns) + ["Similarity"])
 
-# Streamlit App
+    query_vec = vectorizer.transform([user_query])
+    similarity_scores = cosine_similarity(query_vec, tfidf_matrix).flatten()
+
+    df = df.copy()
+    df["Similarity"] = similarity_scores
+
+    # Deduplicate by Name (case-insensitive), keeping the highest similarity entry
+    df["_name_key"] = df["Name"].fillna("").astype(str).str.strip().str.casefold()
+    df_sorted = df.sort_values(["_name_key", "Similarity"], ascending=[True, False])
+    df_deduped = df_sorted.drop_duplicates(subset=["_name_key"], keep="first").drop(columns=["_name_key"])
+
+    # Get top_k by similarity
+    top_df = df_deduped.sort_values("Similarity", ascending=False).head(top_k)
+
+    # Return only the original CSV columns (do not expose internal `combined_text`, `Similarity`)
+    # Hide 'Affiliation' and 'College/Company' as requested
+    unwanted = {"combined_text", "Similarity", "Affiliation", "College/Company"}
+    final_cols = [c for c in top_df.columns if c not in unwanted]
+    return top_df[final_cols]
+
+
+# Streamlit UI
 st.title("Professor Recommendation System")
-st.write("Enter a research topic or area of interest to find top professors.")
 
-user_query = st.text_input("Enter your research query:", "I want to collaborate on Generative AI and LLM Domains. List top professors.")
+user_query = st.text_input("Enter your research query:", "I want to collaborate on Generative AI and LLM Domains.")
+num_results = st.number_input("Number of results", min_value=1, max_value=50, value=5, step=1)
 
 if st.button("Find Professors"):
-    if user_query.strip():
-        st.write("### AI-Generated Recommendations:")
-        final_response = batch_process_and_rank(user_query)
-        st.text_area("Professor Recommendations", final_response, height=300)
-    else:
+    if not user_query or not user_query.strip():
         st.warning("Please enter a valid query.")
+    else:
+        with st.spinner("Computing recommendations..."):
+            try:
+                results = get_local_recommendations(user_query, top_k=int(num_results))
+            except Exception as e:
+                st.error(f"Failed to compute recommendations: {e}")
+                results = pd.DataFrame()
+
+        if results.empty:
+            st.info("No recommendations found.")
+        else:
+            st.write(f"Top {len(results)} matching professors:")
+            # Display all columns for the selected professors
+            st.dataframe(results.reset_index(drop=True))
+            # Also provide a plain text view if user prefers
+            # Detailed table displayed above. Plain-text output and internal fields are hidden.
+    all_responses = []
